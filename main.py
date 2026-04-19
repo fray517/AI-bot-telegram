@@ -5,16 +5,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import sys
 from typing import Any
 
+import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.enums import ParseMode
+from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramNetworkError
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -45,6 +48,8 @@ _MEMORY: ChatMemoryStore | None = None
 _OPENAI: AsyncOpenAI | None = None
 
 TELEGRAM_MAX_MESSAGE_LEN = 4096
+TELEGRAM_MAX_CAPTION_LEN = 1024
+IMAGE_DOWNLOAD_TIMEOUT_SEC = 120
 
 
 def _reload_prompts() -> None:
@@ -155,6 +160,60 @@ async def _send_long_text(message: Message, text: str) -> None:
         await message.answer(part)
 
 
+def _image_generation_kwargs(prompt: str) -> dict[str, Any]:
+    """Параметры Images API: quality только для моделей, где он поддерживается."""
+    params: dict[str, Any] = {
+        "model": config.OPENAI_IMAGE_MODEL,
+        "prompt": prompt,
+        "response_format": "url",
+        "size": config.OPENAI_IMAGE_SIZE,
+    }
+    model_l = config.OPENAI_IMAGE_MODEL.lower()
+    if "dall-e-3" in model_l or "gpt-image" in model_l:
+        params["quality"] = config.OPENAI_IMAGE_QUALITY
+    return params
+
+
+async def _download_image_from_url(url: str) -> bytes:
+    timeout = aiohttp.ClientTimeout(total=IMAGE_DOWNLOAD_TIMEOUT_SEC)
+    async with aiohttp.ClientSession(timeout=timeout) as http:
+        async with http.get(url) as resp:
+            resp.raise_for_status()
+            return await resp.read()
+
+
+async def _generate_openai_image(prompt: str) -> tuple[bytes, str | None]:
+    """Возвращает байты PNG/JPEG/WebP и опционально уточнённый промпт от API."""
+    if _OPENAI is None:
+        raise RuntimeError("Клиент OpenAI не инициализирован")
+    response = await _OPENAI.images.generate(
+        **_image_generation_kwargs(prompt),
+    )
+    if not response.data:
+        raise RuntimeError("Пустой ответ Images API")
+    item = response.data[0]
+    revised = getattr(item, "revised_prompt", None)
+    revised_text = revised if isinstance(revised, str) else None
+
+    url = getattr(item, "url", None)
+    if isinstance(url, str) and url.strip():
+        data = await _download_image_from_url(url)
+        return data, revised_text
+
+    b64 = getattr(item, "b64_json", None)
+    if isinstance(b64, str) and b64.strip():
+        raw = base64.b64decode(b64)
+        return raw, revised_text
+
+    raise RuntimeError("В ответе нет ни url, ни b64_json")
+
+
+def _truncate_caption(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1].rstrip() + "…"
+
+
 # ---------------------------------------------------------------------------
 # Обработчики
 # ---------------------------------------------------------------------------
@@ -168,8 +227,52 @@ async def cmd_start(message: Message) -> None:
         "Привет! Я бот с памятью диалога и переключаемыми режимами.\n\n"
         "Команды:\n"
         "/mode — выбрать режим (промпт)\n"
-        "/reset — очистить историю сообщений\n",
+        "/reset — очистить историю сообщений\n"
+        "/image или /img — сгенерировать картинку по описанию\n"
+        "Пример: <code>/image кот в космосе</code>\n",
+        parse_mode=ParseMode.HTML,
     )
+
+
+@router.message(Command(commands=["image", "img"]))
+async def cmd_image(message: Message, command: CommandObject) -> None:
+    if _OPENAI is None:
+        await message.answer("Клиент OpenAI недоступен.")
+        return
+    raw = (command.args or "").strip()
+    if not raw:
+        await message.answer(
+            "Опишите картинку после команды.\n"
+            "Пример: /image закат над морем, акварель",
+        )
+        return
+
+    await message.bot.send_chat_action(
+        chat_id=message.chat.id,
+        action=ChatAction.UPLOAD_PHOTO,
+    )
+
+    try:
+        image_bytes, revised = await _generate_openai_image(raw)
+    except APIError as exc:
+        logger.exception("Ошибка OpenAI Images API")
+        await message.answer(
+            "Не удалось сгенерировать изображение.\n"
+            f"Детали: {exc}",
+        )
+        return
+    except Exception:
+        logger.exception("Ошибка при генерации изображения")
+        await message.answer("Ошибка при генерации или загрузке изображения.")
+        return
+
+    caption: str | None = None
+    if revised and revised.strip():
+        cap = f"Уточнённый промпт: {revised.strip()}"
+        caption = _truncate_caption(cap, TELEGRAM_MAX_CAPTION_LEN)
+
+    photo = BufferedInputFile(image_bytes, filename="openai.png")
+    await message.answer_photo(photo, caption=caption)
 
 
 @router.message(Command("mode"))
@@ -293,7 +396,11 @@ async def main() -> None:
     dp = Dispatcher()
     dp.include_router(router)
 
-    logger.info("Бот запущен, модель OpenAI: %s", config.OPENAI_MODEL)
+    logger.info(
+        "Бот запущен. Чат: %s, изображения: %s",
+        config.OPENAI_MODEL,
+        config.OPENAI_IMAGE_MODEL,
+    )
     try:
         async with Bot(
             token=config.TELEGRAM_BOT_TOKEN,

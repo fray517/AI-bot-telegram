@@ -57,6 +57,10 @@ TELEGRAM_BOT_TOKEN: str = _read_env_str("TELEGRAM_BOT_TOKEN")
 TELEGRAM_PROXY: str = _read_env_str("TELEGRAM_PROXY")
 OPENAI_API_KEY: str = _read_env_str("OPENAI_API_KEY")
 OPENAI_MODEL: str = _read_env_str("OPENAI_MODEL", "gpt-5-mini")
+# Генерация изображений (Images API), см. документацию OpenAI по модели и размеру.
+OPENAI_IMAGE_MODEL: str = _read_env_str("OPENAI_IMAGE_MODEL", "dall-e-3")
+OPENAI_IMAGE_SIZE: str = _read_env_str("OPENAI_IMAGE_SIZE", "1024x1024")
+OPENAI_IMAGE_QUALITY: str = _read_env_str("OPENAI_IMAGE_QUALITY", "standard")
 MEMORY_FILE: Path = _memory_file_path()
 PROMPTS_FILE: Path = _BASE_DIR / "prompts.json"
 HISTORY_LIMIT: int = _read_env_int("HISTORY_LIMIT", 5)
